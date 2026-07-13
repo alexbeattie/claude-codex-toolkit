@@ -1,0 +1,30 @@
+#!/bin/zsh
+# Combined live usage view: Codex + Claude side by side.
+# Delegates to codex-usage and claude-usage (same dir). Token counts exact;
+# cost estimates use each tool's configured per-1M rates.
+HERE="${0:A:h}"
+
+show() {
+  echo "═══ CODEX PLAN ══════════════════════════════════════"
+  "$HERE/codex-plan" 2>&1
+  echo
+  echo "═══ CODEX SESSION ═══════════════════════════════════"
+  "$HERE/codex-usage" 2>&1 | grep -vE '^Tip:|^$'
+  echo
+  echo "═══ CLAUDE SESSION ══════════════════════════════════"
+  "$HERE/claude-usage" 2>&1 | grep -vE '^Tip:|^$'
+}
+
+if [ "$1" = "--watch" ] || [ "$1" = "-w" ]; then
+  while true; do
+    clear
+    echo "AI live usage (Codex + Claude) — refreshing every 5s; Ctrl-C to stop"
+    echo
+    show
+    sleep 5
+  done
+else
+  show
+  echo
+  echo "Tip: 'ai-usage --watch' for a live refreshing view."
+fi

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# hx-tmux — build the harness tmux session.
+#
+#   ┌─────────────────────┬─────────────────────┐
+#   │  CODEX (executor)   │  CLAUDE (executor)  │
+#   ├─────────────────────┴─────────────────────┤
+#   │  DISPATCHER  (type: hx "task")            │
+#   ├───────────────────────────────────────────┤
+#   │  ai-usage --watch                         │
+#   └───────────────────────────────────────────┘
+#
+# The dispatcher gets the pane IDs of the two executor panes via env vars,
+# so `hx` knows where to send-keys. The classifier runs INSIDE the dispatcher
+# (free, via codex) — it has no pane of its own.
+
+set -euo pipefail
+SESSION="${HX_SESSION:-harness}"
+HX_HOME="${HX_HOME:-$HOME/.codex}"
+DIR="${1:-$PWD}"   # working directory for the executors
+
+tmux has-session -t "$SESSION" 2>/dev/null && {
+  echo "session '$SESSION' exists — attaching."; exec tmux attach -t "$SESSION"; }
+
+# top-left: codex executor
+tmux new-session -d -s "$SESSION" -c "$DIR" -x 220 -y 50
+CODEX_PANE="$(tmux display -p -t "$SESSION" '#{pane_id}')"
+tmux send-keys -t "$CODEX_PANE" "clear; echo '── CODEX executor (free, gpt-5.5) ──'" Enter
+
+# top-right: claude executor
+tmux split-window -h -t "$CODEX_PANE" -c "$DIR"
+CLAUDE_PANE="$(tmux display -p -t "$SESSION" '#{pane_id}')"
+tmux send-keys -t "$CLAUDE_PANE" "clear; echo '── CLAUDE executor (\$ real, Opus 4.8) ──'" Enter
+
+# middle: dispatcher (knows both pane IDs)
+tmux split-window -v -t "$CODEX_PANE" -c "$DIR" -l 14
+DISPATCH_PANE="$(tmux display -p -t "$SESSION" '#{pane_id}')"
+tmux send-keys -t "$DISPATCH_PANE" \
+  "export HX_CODEX_PANE='$CODEX_PANE' HX_CLAUDE_PANE='$CLAUDE_PANE'" Enter
+tmux send-keys -t "$DISPATCH_PANE" \
+  "clear; echo 'DISPATCHER ready. Try:  hx \"refactor the chart loader\"'" Enter
+
+# bottom: live meters
+tmux split-window -v -t "$DISPATCH_PANE" -l 8
+WATCH_PANE="$(tmux display -p -t "$SESSION" '#{pane_id}')"
+if command -v ai-usage >/dev/null 2>&1; then
+  tmux send-keys -t "$WATCH_PANE" "ai-usage --watch" Enter
+else
+  tmux send-keys -t "$WATCH_PANE" "echo 'ai-usage not on PATH — add ~/.codex/bin'" Enter
+fi
+
+tmux select-pane -t "$DISPATCH_PANE"
+exec tmux attach -t "$SESSION"

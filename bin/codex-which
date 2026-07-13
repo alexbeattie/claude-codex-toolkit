@@ -1,0 +1,21 @@
+#!/bin/zsh
+# Show current Codex auth mode + configured model at a glance.
+AUTH=~/.codex/auth.json
+CONF=~/.codex/config.toml
+
+if [ -f "$AUTH" ]; then
+  MODE=$(python3 -c "import json;print(json.load(open('$AUTH')).get('auth_mode','?'))" 2>/dev/null)
+else
+  MODE="logged-out"
+fi
+
+MODEL=$(grep -m1 '^model[[:space:]]*=' "$CONF" 2>/dev/null | sed -E 's/^model[[:space:]]*=[[:space:]]*"?([^"]*)"?.*/\1/')
+
+case "$MODE" in
+  apikey)  ICON="💳 API (pay-as-you-go)";;
+  chatgpt) ICON="✅ ChatGPT subscription";;
+  *)       ICON="⚠️  $MODE";;
+esac
+
+echo "Codex auth : $ICON"
+echo "Model      : ${MODEL:-<unset>}"

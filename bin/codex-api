@@ -1,0 +1,15 @@
+#!/bin/zsh
+# Switch Codex to API-key billing (gpt-5.5). Use when your ChatGPT allowance is exhausted.
+set -e
+
+KEY=$(grep -m1 '^export OPENAI_API_KEY=' ~/.zshrc | sed -E 's/^export OPENAI_API_KEY="?([^"]*)"?/\1/')
+if [ -z "$KEY" ]; then
+  echo "No OPENAI_API_KEY found in ~/.zshrc. Add it first." >&2
+  exit 1
+fi
+
+printf %s "$KEY" | codex login --with-api-key
+echo "Switched to API mode."
+~/.codex/bin/codex-which
+echo
+echo "NOTE: restart the Codex desktop app for it to pick this up."

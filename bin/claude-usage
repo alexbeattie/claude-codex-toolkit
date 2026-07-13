@@ -1,0 +1,78 @@
+#!/bin/zsh
+# Live token-usage watcher for the most recent Claude Code session.
+# Token counts are exact. Cost uses Claude Opus 4.8 pricing (per 1M tokens),
+# from the claude-api skill on 2026-06-19:
+#   input $5.00 / output $25.00 / cache write (5m) $6.25 (1.25x) / cache read $0.50 (0.1x)
+: ${CLAUDE_PRICE_IN:=5.00}
+: ${CLAUDE_PRICE_OUT:=25.00}
+: ${CLAUDE_PRICE_CACHE_WRITE:=6.25}
+: ${CLAUDE_PRICE_CACHE_READ:=0.50}
+
+watch_once() {
+  local f="$1"
+  python3 - "$f" "$CLAUDE_PRICE_IN" "$CLAUDE_PRICE_OUT" "$CLAUDE_PRICE_CACHE_WRITE" "$CLAUDE_PRICE_CACHE_READ" <<'PY'
+import sys, json
+f, pin, pout, pcw, pcr = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+inp = out = cw = cr = 0
+msgs = 0
+model = None
+last_ctx = 0
+with open(f) as fh:
+    for line in fh:
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        msg = o.get("message")
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") != "assistant":
+            continue
+        u = msg.get("usage")
+        if not isinstance(u, dict):
+            continue
+        model = msg.get("model") or model
+        i = u.get("input_tokens", 0)
+        ccw = u.get("cache_creation_input_tokens", 0)
+        ccr = u.get("cache_read_input_tokens", 0)
+        ot = u.get("output_tokens", 0)
+        inp += i; cw += ccw; cr += ccr; out += ot
+        msgs += 1
+        # context footprint of this turn = everything fed in + produced
+        last_ctx = i + ccw + ccr + ot
+if msgs == 0:
+    print("No assistant token usage recorded yet in this session."); sys.exit()
+cost = inp*pin/1e6 + cw*pcw/1e6 + cr*pcr/1e6 + out*pout/1e6
+total = inp + cw + cr + out
+print(f"  model        : {model or 'unknown'}")
+print(f"  assistant msgs: {msgs:,}")
+print(f"  input        : {inp:,}  (uncached)")
+print(f"  cache write  : {cw:,}")
+print(f"  cache read   : {cr:,}")
+print(f"  output       : {out:,}")
+print(f"  total tokens : {total:,}")
+print(f"  last turn ctx: {last_ctx:,}")
+print(f"  est. cost    : ${cost:,.4f}   (in ${pin}/out ${pout}/cw ${pcw}/cr ${pcr} per 1M)")
+PY
+}
+
+PROJECTS=~/.claude/projects
+LATEST=$(find "$PROJECTS" -name '*.jsonl' -type f 2>/dev/null -exec ls -t {} + | head -1)
+if [ -z "$LATEST" ]; then echo "No Claude Code sessions found under $PROJECTS."; exit 1; fi
+
+if [ "$1" = "--watch" ] || [ "$1" = "-w" ]; then
+  while true; do
+    clear
+    echo "Claude live usage — $(basename "$LATEST")"
+    echo "(refreshing every 5s; Ctrl-C to stop)"
+    echo
+    watch_once "$LATEST"
+    sleep 5
+  done
+else
+  echo "Claude usage — $(basename "$LATEST")"
+  echo
+  watch_once "$LATEST"
+  echo
+  echo "Tip: 'claude-usage --watch' for a live refreshing view."
+fi

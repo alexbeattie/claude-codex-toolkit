@@ -1,0 +1,20 @@
+#!/bin/zsh
+# Switch Codex back to your ChatGPT subscription. Run when your allowance has reset.
+# Logs out of API mode, then starts an interactive (browser) ChatGPT login.
+set -e
+
+codex logout 2>/dev/null || true
+echo "Logging in with your ChatGPT account via device code..."
+echo "(a URL + one-time code will print; open the URL on any browser and enter the code)"
+echo
+# Device auth avoids the localhost-callback browser flow that has hung before.
+# Pass --browser to force the old redirect flow instead.
+if [ "$1" = "--browser" ]; then
+  codex login
+else
+  codex login --device-auth
+fi
+echo "Switched to ChatGPT mode."
+~/.codex/bin/codex-which
+echo
+echo "NOTE: restart the Codex desktop app for it to pick this up."

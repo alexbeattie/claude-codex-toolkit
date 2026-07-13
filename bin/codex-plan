@@ -1,0 +1,80 @@
+#!/bin/zsh
+# Show ChatGPT-plan usage for Codex, from the most recent rate_limits event
+# OpenAI recorded in the session logs. This is REAL plan consumption (not an
+# estimate) — but only updates while you're in ChatGPT auth mode and actively
+# using Codex. In API mode it shows the last known ChatGPT-mode reading.
+python3 - <<'PY'
+import json, glob, os, time, calendar
+
+latest = None
+for f in sorted(glob.glob(os.path.expanduser('~/.codex/sessions/**/*.jsonl'), recursive=True)):
+    try:
+        for line in open(f):
+            if '"rate_limits"' not in line:
+                continue
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            rl = o.get('payload', {}).get('rate_limits')
+            if rl:
+                latest = (o.get('timestamp'), rl)
+    except Exception:
+        pass
+
+if not latest:
+    print("No ChatGPT-plan usage recorded yet.")
+    print("Switch to ChatGPT mode (codex-chatgpt) and use Codex once to populate this.")
+    raise SystemExit
+
+ts, rl = latest
+now = time.time()
+
+def fmt_reset(epoch):
+    if not epoch:
+        return "?"
+    secs = epoch - now
+    if secs <= 0:
+        return "now"
+    h, m = divmod(int(secs // 60), 60)
+    d, h = divmod(h, 24)
+    if d: return f"{d}d {h}h"
+    if h: return f"{h}h {m}m"
+    return f"{m}m"
+
+def bar(pct):
+    pct = max(0, min(100, pct))
+    filled = int(round(pct / 5))           # 20-cell bar
+    return "█" * filled + "░" * (20 - filled)
+
+def window_name(mins):
+    if mins == 300: return "5-hour window"
+    if mins == 10080: return "weekly window"
+    if mins % 1440 == 0: return f"{mins // 1440}-day window"
+    if mins % 60 == 0: return f"{mins // 60}-hour window"
+    return f"{mins}-min window"
+
+print(f"Plan: {rl.get('plan_type', '?')}    (reading from {ts})")
+cr = rl.get('credits') or {}
+if cr.get('unlimited'):
+    print("Credits: unlimited")
+elif cr.get('has_credits'):
+    print(f"Credits: {cr.get('balance', '?')}")
+print()
+
+for key in ('primary', 'secondary'):
+    w = rl.get(key)
+    if not w:
+        continue
+    pct = w.get('used_percent', 0)
+    print(f"  {window_name(w.get('window_minutes', 0)):14} {bar(pct)} {pct:.0f}%   resets in {fmt_reset(w.get('resets_at'))}")
+
+try:
+    reading_epoch = calendar.timegm(time.strptime(ts.split('.')[0], '%Y-%m-%dT%H:%M:%S'))
+    age_min = int((now - reading_epoch) // 60)
+    age = f"{age_min // 60}h {age_min % 60}m" if age_min >= 60 else f"{age_min}m"
+except Exception:
+    age = "?"
+print()
+print(f"  (reading is {age} old; updates only in ChatGPT mode while using Codex)")
+PY

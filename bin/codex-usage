@@ -1,0 +1,73 @@
+#!/bin/zsh
+# Live Codex token-usage watcher for the most recent session.
+# Token counts are exact. Cost is an estimate using gpt-5.5 rates (per 1M tokens),
+# verified from https://developers.openai.com/api/docs/pricing on 2026-06-19.
+# Defaults = SHORT-context tier. For LONG-context turns, run with:
+#   CODEX_PRICE_IN=10 CODEX_PRICE_CACHED=1 CODEX_PRICE_OUT=45 codex-usage
+: ${CODEX_PRICE_IN:=5.00}        # $ per 1M input tokens   (gpt-5.5 short ctx)
+: ${CODEX_PRICE_CACHED:=0.50}    # $ per 1M cached input   (gpt-5.5 short ctx)
+: ${CODEX_PRICE_OUT:=30.00}      # $ per 1M output tokens  (gpt-5.5 short ctx)
+
+# Auth mode decides whether the dollar figure is real spend (API) or a shadow
+# number (ChatGPT subscription draws plan quota, not dollars — see codex-plan).
+AUTH=~/.codex/auth.json
+CODEX_AUTH_MODE=$(python3 -c "import json;print(json.load(open('$AUTH')).get('auth_mode','?'))" 2>/dev/null || echo '?')
+
+watch_once() {
+  local f="$1"
+  python3 - "$f" "$CODEX_PRICE_IN" "$CODEX_PRICE_CACHED" "$CODEX_PRICE_OUT" "$CODEX_AUTH_MODE" <<'PY'
+import sys, json
+f, pin, pcache, pout = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
+mode = sys.argv[5] if len(sys.argv) > 5 else "?"
+last=None
+with open(f) as fh:
+    for line in fh:
+        try:
+            o=json.loads(line)
+        except Exception:
+            continue
+        if o.get("payload",{}).get("type")=="token_count":
+            last=o["payload"]["info"]
+if not last:
+    print("No token usage recorded yet in this session."); sys.exit()
+t=last["total_token_usage"]
+inp, cached, out = t["input_tokens"], t.get("cached_input_tokens",0), t["output_tokens"]
+uncached=max(inp-cached,0)
+cost = uncached*pin/1e6 + cached*pcache/1e6 + out*pout/1e6
+cw=last.get("model_context_window")
+ll=last.get("last_token_usage",{})
+print(f"  total tokens : {t['total_tokens']:,}")
+print(f"  input        : {inp:,}  (cached {cached:,})")
+print(f"  output       : {out:,}  (reasoning {t.get('reasoning_output_tokens',0):,})")
+print(f"  last turn    : {ll.get('total_tokens',0):,}")
+if cw: print(f"  ctx window   : {ll.get('total_tokens',0):,} / {cw:,}  ({100*ll.get('total_tokens',0)/cw:.0f}%)")
+if mode == "chatgpt":
+    billing = "shadow — ChatGPT plan, not billed; see codex-plan"
+elif mode == "apikey":
+    billing = "billed to API"
+else:
+    billing = f"auth={mode}"
+print(f"  est. cost    : ${cost:,.4f}   ({billing})")
+print(f"                 rates: in ${pin}/cached ${pcache}/out ${pout} per 1M")
+PY
+}
+
+LATEST=$(find ~/.codex/sessions -name '*.jsonl' -type f 2>/dev/null -exec ls -t {} + | head -1)
+if [ -z "$LATEST" ]; then echo "No Codex sessions found."; exit 1; fi
+
+if [ "$1" = "--watch" ] || [ "$1" = "-w" ]; then
+  while true; do
+    clear
+    echo "Codex live usage — $(basename "$LATEST")"
+    echo "(refreshing every 5s; Ctrl-C to stop)"
+    echo
+    watch_once "$LATEST"
+    sleep 5
+  done
+else
+  echo "Codex usage — $(basename "$LATEST")"
+  echo
+  watch_once "$LATEST"
+  echo
+  echo "Tip: 'codex-usage --watch' for a live refreshing view."
+fi

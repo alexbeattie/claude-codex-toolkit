@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# hx-scout — scout-then-finish chain.
+#   1. SCOUT (Codex, free, read-only): reads the repo, writes an implementation brief.
+#   2. GATE  (you): review the brief, approve or abort before spending a Claude dollar.
+#   3. FINISH (Claude, $ real): implements using the brief, so its expensive tokens
+#      start with discovery already done instead of crawling the repo itself.
+#
+# Usage:
+#   hx-scout "add a loading spinner to FileUpload while parsing"
+#   hx-scout -y "task"     skip the gate (auto-approve — spends $ without review)
+#
+# Run from inside the target git repo (the executors work in $PWD).
+
+set -euo pipefail
+
+HX_HOME="${HX_HOME:-$HOME/.codex}"
+LEDGER="$HX_HOME/harness-ledger.jsonl"
+CODEX_BIN="${CODEX_BIN:-codex}"
+CLAUDE_BIN="${CLAUDE_BIN:-claude}"
+
+AUTO=0
+[[ "${1:-}" == "-y" ]] && { AUTO=1; shift; }
+TASK="${*:-}"
+[[ -z "$TASK" ]] && { echo "usage: hx-scout [-y] \"task\""; exit 1; }
+
+ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# ---- 1. SCOUT (Codex, free, read-only) ------------------------------------
+echo "── SCOUT (Codex, free) ── reading the repo…"
+SCOUT_PROMPT="You are a SCOUT. Do NOT write or change any files. Read the repo and
+produce a tight implementation brief for the task below. Another engineer will
+implement from your brief, so be specific and concise. Output these sections:
+
+TARGET FILES: exact paths to touch (and why each)
+CHANGE: what to do, concretely, step by step
+GOTCHAS: edge cases, existing patterns to match, things that could break
+CONFIDENCE: high/medium/low + one line on what you're unsure about
+
+Keep it under ~400 words. No code blocks unless a 2-3 line snippet is essential.
+
+TASK:
+$TASK"
+
+BRIEF="$("$CODEX_BIN" exec --sandbox read-only --skip-git-repo-check "$SCOUT_PROMPT" 2>/dev/null)"
+
+echo
+echo "──────────── IMPLEMENTATION BRIEF ────────────"
+echo "$BRIEF"
+echo "──────────────────────────────────────────────"
+echo
+
+# ---- 2. GATE --------------------------------------------------------------
+if [[ "$AUTO" == "0" ]]; then
+  echo "Next step hands this to Claude (real money). Review the brief above."
+  read -r -p "Proceed to implement with Claude? [y/N] " ans
+  case "$ans" in
+    y|Y|yes) ;;
+    *) echo "Aborted before spending a Claude dollar. Brief cost \$0 (Codex)."; exit 0;;
+  esac
+fi
+
+# ---- 3. FINISH (Claude, $ real) -------------------------------------------
+echo "── FINISH (Claude, \$ real money) ── implementing…"
+FINISH_PROMPT="Be terse. A scout has already mapped the repo. Implement the task
+using this brief. Trust the brief's file paths; only re-read a file if you must.
+
+BRIEF:
+$BRIEF
+
+TASK:
+$TASK"
+
+"$CLAUDE_BIN" -p "$FINISH_PROMPT" --effort high
+
+# ---- ledger ---------------------------------------------------------------
+python3 - "$LEDGER" "$TASK" <<'PY' 2>/dev/null || true
+import json, sys, time
+ledger, task = sys.argv[1], sys.argv[2]
+with open(ledger, "a") as f:
+    f.write(json.dumps({
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "model": "scout-chain", "effort": "high", "brevity": True,
+        "reason": "codex scout -> claude finish", "task": task[:200],
+    }) + "\n")
+PY
+
+echo
+echo "── done. Codex scouted free; Claude implemented the hard part. ──"

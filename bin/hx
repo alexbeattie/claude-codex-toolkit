@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# hx — two-model coding harness dispatcher
+# Classifies a task (free, via codex), routes it to codex or claude, logs spend.
+#
+# Usage:
+#   hx "your task here"          classify + route + run
+#   hx -c "your task"            classify only, print the verdict, don't run
+#   hx -m codex "task"           force model, skip classifier
+#   hx -m claude "task"
+#   hx ledger                    show this session's ledger summary
+#
+# Layout assumption: run inside the tmux harness (hx-tmux). The dispatcher
+# sends work to the CODEX or CLAUDE pane. Outside tmux it runs inline.
+
+set -euo pipefail
+
+HX_HOME="${HX_HOME:-$HOME/.codex}"
+BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LEDGER="$HX_HOME/harness-ledger.jsonl"
+AUTH="$HX_HOME/auth.json"
+
+# --- CONFIRM THESE TWO LINES match your machine -----------------------------
+# Codex headless. --ephemeral keeps classifier runs out of rollout files.
+CODEX_BIN="${CODEX_BIN:-codex}"
+# Claude Code headless one-shot. -p = print mode (non-interactive).
+CLAUDE_BIN="${CLAUDE_BIN:-claude}"
+# ----------------------------------------------------------------------------
+
+# tmux pane targets (set by hx-tmux). Empty = run inline.
+CODEX_PANE="${HX_CODEX_PANE:-}"
+CLAUDE_PANE="${HX_CLAUDE_PANE:-}"
+
+ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+plan_pct() {
+  # Percent of ChatGPT plan quota already used. Best-effort: parse codex-plan.
+  # Falls back to 0 if unavailable so classifier still runs.
+  if command -v codex-plan >/dev/null 2>&1; then
+    codex-plan 2>/dev/null | grep -oE '[0-9]+%' | head -1 | tr -d '%' || echo 0
+  else
+    echo 0
+  fi
+}
+
+auth_mode() {
+  python3 -c "import json;print(json.load(open('$AUTH')).get('auth_mode','?'))" \
+    2>/dev/null || echo '?'
+}
+
+classify() {
+  local task="$1" pct="$2"
+  local sys; sys="$(cat "$BIN/_classify_prompt.txt")"
+  # Codex is free — the classifier never costs a Claude dollar.
+  printf '%s\n\nCODEX_PLAN_PCT=%s\n\nTASK:\n%s\n' "$sys" "$pct" "$task" \
+      | "$CODEX_BIN" exec --ephemeral --sandbox read-only --skip-git-repo-check \
+          --output-schema "$BIN/_classify_schema.json" - 2>/dev/null
+}
+
+log_ledger() {
+  # $1=model $2=effort $3=brevity $4=reason $5=task
+  python3 - "$@" >>"$LEDGER" <<'PY'
+import json, sys, time
+model, effort, brevity, reason, task = sys.argv[1:6]
+print(json.dumps({
+    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "model": model, "effort": effort, "brevity": brevity == "true",
+    "reason": reason, "task": task[:200],
+}))
+PY
+}
+
+run_codex() {
+  local task="$1"
+  if [[ -n "$CODEX_PANE" ]]; then
+    tmux send-keys -t "$CODEX_PANE" "$CODEX_BIN exec \"$task\"" Enter
+    echo "→ dispatched to CODEX pane ($CODEX_PANE)"
+  else
+    "$CODEX_BIN" exec --skip-git-repo-check "$task"
+  fi
+}
+
+run_claude() {
+  local task="$1" effort="$2" brevity="$3"
+  local prefix=""
+  [[ "$brevity" == "true" ]] && prefix="Be terse. Answer with the minimum. "
+  # NOTE: confirm your Claude Code effort flag name; using --effort as placeholder.
+  if [[ -n "$CLAUDE_PANE" ]]; then
+    tmux send-keys -t "$CLAUDE_PANE" \
+      "$CLAUDE_BIN -p \"${prefix}${task}\" --effort $effort" Enter
+    echo "→ dispatched to CLAUDE pane ($CLAUDE_PANE)  [\$ real money]"
+  else
+    "$CLAUDE_BIN" -p "${prefix}${task}" --effort "$effort"
+  fi
+}
+
+# ---- ledger summary --------------------------------------------------------
+if [[ "${1:-}" == "ledger" ]]; then
+  [[ -f "$LEDGER" ]] || { echo "no ledger yet ($LEDGER)"; exit 0; }
+  python3 - "$LEDGER" <<'PY'
+import json, sys, collections
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+by = collections.Counter(r["model"] for r in rows)
+print(f"dispatches: {len(rows)}   codex(free): {by['codex']}   claude($): {by['claude']}")
+print("--- recent ---")
+for r in rows[-10:]:
+    tag = "$" if r["model"] == "claude" else " "
+    print(f"  {tag} {r['model']:6} {r['effort']:5} {r['reason'][:50]:50} | {r['task'][:40]}")
+print("\nRule of thumb: every claude($) line is real money. codex lines are free quota.")
+PY
+  exit 0
+fi
+
+# ---- arg parsing -----------------------------------------------------------
+CLASSIFY_ONLY=0; FORCE=""
+while [[ "${1:-}" == -* ]]; do
+  case "$1" in
+    -c) CLASSIFY_ONLY=1; shift;;
+    -m) FORCE="$2"; shift 2;;
+    *) echo "unknown flag $1"; exit 1;;
+  esac
+done
+TASK="${*:-}"
+[[ -z "$TASK" ]] && { echo "usage: hx [-c] [-m codex|claude] \"task\""; exit 1; }
+
+# ---- classify (or use forced model) ---------------------------------------
+if [[ -n "$FORCE" ]]; then
+  MODEL="$FORCE"; EFFORT="high"; BREVITY="true"; REASON="forced by user"
+else
+  PCT="$(plan_pct)"
+  VERDICT="$(classify "$TASK" "$PCT")"
+  PARSED="$(python3 -c '
+import json,sys
+v=json.loads(sys.stdin.read())
+print("%s\t%s\t%s\t%s" % (v["model"],v["effort"],str(v["brevity"]).lower(),v["reason"]))
+' <<<"$VERDICT")"
+  MODEL="$(cut -f1 <<<"$PARSED")"
+  EFFORT="$(cut -f2 <<<"$PARSED")"
+  BREVITY="$(cut -f3 <<<"$PARSED")"
+  REASON="$(cut -f4 <<<"$PARSED")"
+fi
+
+echo "verdict: $MODEL  effort=$EFFORT  brevity=$BREVITY  ($REASON)"
+[[ "$MODEL" == "claude" ]] && echo "  ⚠ this one spends real dollars (auth=$(auth_mode))"
+
+[[ "$CLASSIFY_ONLY" == "1" ]] && exit 0
+
+# ---- log + dispatch --------------------------------------------------------
+log_ledger "$MODEL" "$EFFORT" "$BREVITY" "$REASON" "$TASK"
+if [[ "$MODEL" == "claude" ]]; then
+  run_claude "$TASK" "$EFFORT" "$BREVITY"
+else
+  run_codex "$TASK"
+fi
